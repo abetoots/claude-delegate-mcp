@@ -1,50 +1,29 @@
 # claude-delegate-mcp
 
-A stdio MCP server with one tool, `claude`. It lets a Codex or Antigravity session ask Claude for a one-shot, read-only second opinion. The calling session can never get more through it than it already has.
-
-Claude itself never registers this server. The Codex wrapper injects it into each thread it starts. The hub delivers it to agy's `mcp_config.json`.
+A stdio MCP server with one tool, `claude`. It lets a Codex or Antigravity session ask Claude for a one-shot, read-only second opinion.
 
 ## What a call may do
 
-- The child is `claude -p --restricted` with only `Read`, `Glob`, `Grep`, `WebSearch` and `WebFetch`. It has no write or shell tools, no MCP servers, and no saved session (`src/claude.ts`).
-- Its `cwd` and `add_dirs` must resolve, after realpath, inside the parent session's directories. Paths outside are refused before anything runs.
-- The child cannot call the delegate again (`CLAUDE_DELEGATE_DEPTH`).
-- Its timeout defaults to 20 min, may not exceed 30 min, and is cut to the ticket's remaining life.
-
-## Admission
-
-Every call needs a delegation ticket in `AI_DELEGATION_TICKET`. The parent's wrapper issues one per session through the hub's `bin/delegation-ticket`. A ticket has a budget of 4 calls and expires with the parent's grant, or after 8 h, whichever comes first. The checks run in this order (`src/server.ts`):
-
-1. depth;
-2. ticket present;
-3. `show`;
-4. paths inside the parent;
-5. parent revalidated with the hub's `bin/grant-check` (phase `resume`), including its effective-scope hash;
-6. `consume` (spends one unit);
-7. spawn.
-
-A refusal before step 6 spends nothing.
+- Claude runs in restricted mode with `Read`, `Glob`, `Grep`, `WebSearch` and `WebFetch`, an empty MCP configuration, and an ephemeral session. [Child process options](src/claude.ts)
+- The server validates arguments, checks whether it was started by another leg, then resolves `cwd` and `add_dirs` before running Claude. A leg is an AI session started by a delegation server. Relative paths in either field start at the server's working directory. Each resolved path must be that directory or a descendant. [Call handling](src/server.ts)
+- The server marks the child with `AI_LEG_DEPTH=1`. A non-empty marker in the server's environment or in an ancestor process's environment makes the server refuse delegation. On Linux the server reads ancestor environments through `/proc`. [Depth check](src/leg-depth.ts)
+- The timeout defaults to 20 minutes and has a 30 minute cap.
 
 ## Receipts
 
-Every call appends one line to `~/.local/state/claude-delegate/receipts.jsonl` (or `$CLAUDE_DELEGATE_STATE_DIR`), mode 0600. The line records the status, the reason, the ticket's hash, the parent harness, project and cwd, the child's resolved `child_cwd` and `child_add_dirs`, the model and the duration. Prompts, responses, checker text and stderr are never written.
+Each call appends a JSON line to `~/.local/state/claude-delegate/receipts.jsonl`. Set `CLAUDE_DELEGATE_STATE_DIR` to choose a different directory. New receipt files use mode `0600`.
+
+Receipts contain the event timestamp, status, reason, server working directory and any resolved child directories. When Claude returns a result, the receipt also records the resolved model and duration. Receipt logging excludes prompts, responses, and stderr. [Receipt writer](src/server.ts)
 
 ## Build and test
 
 ```sh
-npm ci && npm run build   # dist/index.js is what the wrappers run
-npm test                  # vitest; helper and checker default to missing paths
+npm ci && npm run build
+npm test
 ```
 
-## Environment
-
-| variable | default |
-|---|---|
-| `AI_DELEGATION_TICKET` | none (required) |
-| `AI_DELEGATION_TICKET_HELPER` | `~/ai-cli-sync/bin/delegation-ticket` |
-| `AI_GRANT_CHECK` | `~/ai-cli-sync/bin/grant-check` |
-| `CLAUDE_DELEGATE_STATE_DIR` | `~/.local/state/claude-delegate` |
+Register `node /path/to/claude-delegate-mcp/dist/index.js` as a stdio MCP server in the calling harness.
 
 ## Withdrawing it
 
-For agy, run `bin/apply --withdraw claude` in the hub first; it needs the `delegation.claude` declaration present. Then remove the declaration. For Codex, revert the wrapper to its pre-E5 commit and restart it. Running sessions keep the tool until they end, and their tickets expire within 8 h.
+Remove the server's entry from the harness that registers it.

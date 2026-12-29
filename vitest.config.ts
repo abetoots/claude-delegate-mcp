@@ -5,5 +5,5 @@ import { defineConfig } from 'vitest/config';
 
 const dir = mkdtempSync(join(tmpdir(), 'delegate-test-'));
 export default defineConfig({
-  test: { env: { AI_DELEGATION_TICKET_HELPER: join(dir, 'missing-ticket-helper'), AI_GRANT_CHECK: join(dir, 'missing-grant-check'), CLAUDE_DELEGATE_STATE_DIR: dir } },
+  test: { env: { HOME: dir, CLAUDE_DELEGATE_STATE_DIR: dir } },
 });

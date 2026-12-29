@@ -43,9 +43,8 @@ function cancelled(): Error & { code: string } {
 
 export function runClaude(opts: ClaudeOptions, hooks: RunHooks = {}): Promise<ClaudeResult> {
   if (hooks.signal?.aborted) return Promise.reject(cancelled());
-  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_DELEGATE_DEPTH: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env, AI_LEG_DEPTH: '1' };
   delete env.CLAUDECODE;
-  delete env.AI_DELEGATION_TICKET;
 
   return new Promise((resolve, reject) => {
     const started = Date.now();
