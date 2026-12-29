@@ -25,13 +25,13 @@ describe('Claude runner', () => {
       .toEqual(['--effort', 'high', '--add-dir', '/a', '--add-dir', '/b']);
   });
 
-  it('sends exactly one type-user message and strips inherited delegation markers', async () => {
+  it('sends one user message and marks the child as a leg', async () => {
     process.env.CLAUDECODE = 'secret';
-    process.env.AI_DELEGATION_TICKET = 'secret';
+    process.env.AI_LEG_DEPTH = '0';
     const result = await runClaude({ ...opts, prompt: 'inspect' }, { bin });
     expect(JSON.parse(result.response)).toEqual({
       stdin: '{"type":"user","message":{"role":"user","content":"inspect"}}\n',
-      cwd: opts.cwd, depth: '1', claudecode: null, ticket: null,
+      cwd: opts.cwd, depth: '1', claudecode: null,
     });
   });
 

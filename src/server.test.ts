@@ -1,49 +1,65 @@
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, realpathSync, existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import type { ClaudeResult, runClaude } from './claude.js';
 import { createServer } from './server.js';
-import { TicketClient } from './ticket-client.js';
-import { GrantClient } from './grant-client.js';
 
-let dir: string, project: string, receipt: string, settings: string;
+let dir: string, root: string, receipt: string, settings: string;
 let client: Client;
-let ticket: any, tickets: any, grants: any, run: any;
-const result = { session_id: 's', status: 'ok', response: 'answer', model_resolved: 'resolved', duration_seconds: 1, num_turns: 1 };
-const decision = { allowed: true, reason: 'allowed', effectiveHash: 'hash' };
+const run = vi.fn<typeof runClaude>();
+const result: ClaudeResult = { session_id: 's', status: 'ok', response: 'answer', model_resolved: 'resolved', duration_seconds: 1, num_turns: 1 };
+const depthMessage = 'refused: this leg was started by another leg (AI_LEG_DEPTH is set); only a lead may call a leg';
+
+async function connect(options: Parameters<typeof createServer>[0] = {}) {
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await createServer({ root, runClaude: run, receiptPath: receipt, settingsPath: settings, keepaliveMs: 10, ...options }).connect(b);
+  const client = new Client({ name: 'test', version: '1' });
+  onTestFinished(() => client.close());
+  await client.connect(a);
+  return client;
+}
 
 beforeEach(async () => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), 'delegate-')));
-  project = join(dir, 'project'); mkdirSync(project);
-  receipt = join(dir, 'state', 'receipts.jsonl'); settings = join(dir, 'settings.json');
-  process.env.AI_DELEGATION_TICKET = 'a'.repeat(32); delete process.env.CLAUDE_DELEGATE_DEPTH;
-  ticket = { allowed: true, reason: 'allowed', grant_id: null, parent_harness: 'codex', project: 'p', dispatch_id: 'd', effective_hash: 'hash', revision: null, cwd: project, add_dirs: [], remaining: 4, expires_at: '2099-01-01T00:00:00Z' };
-  tickets = { show: vi.fn(async () => ticket), consume: vi.fn(async () => ({ ...ticket, remaining: 3 })) };
-  grants = { check: vi.fn(async () => decision) };
-  run = vi.fn(async () => result);
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await createServer({ tickets, grants, runClaude: run, receiptPath: receipt, settingsPath: settings, keepaliveMs: 10 }).connect(b);
-  client = new Client({ name: 'test', version: '1' }); await client.connect(a);
+  root = join(dir, 'root');
+  mkdirSync(root);
+  receipt = join(dir, 'state', 'receipts.jsonl');
+  settings = join(dir, 'settings.json');
+  vi.stubEnv('AI_DELEGATION_TICKET', undefined);
+  vi.stubEnv('CLAUDE_DELEGATE_DEPTH', undefined);
+  run.mockReset().mockResolvedValue(result);
+  client = await connect({ startedByLeg: false });
 });
-afterEach(async () => {
-  if (existsSync(receipt)) for (const line of readFileSync(receipt, 'utf8').trim().split('\n')) {
-    const row = JSON.parse(line);
-    expect(line).not.toContain('secret');
-    expect(line).not.toContain('secret prompt');
-    expect(Object.keys(row).sort()).toEqual(['ts', 'status', 'reason', 'ticket_hash', 'parent_harness', 'dispatch_id', 'project', 'cwd', 'child_cwd', 'child_add_dirs', ...(row.status === 'ok' || row.status === 'timeout' || (row.status === 'error' && 'model_resolved' in row) ? ['model_resolved', 'duration_seconds'] : [])].sort());
-  }
-  await client.close(); delete process.env.AI_DELEGATION_TICKET; delete process.env.CLAUDE_DELEGATE_DEPTH; });
-const call = (args: Record<string, unknown> = {}) => client.callTool({ name: 'claude', arguments: { prompt: 'secret prompt', ...args } });
-const lastReceipt = () => JSON.parse(readFileSync(receipt, 'utf8').trim().split('\n').at(-1)!);
-const expectRefusedClean = (response: any, reason: string) => { expect(response.isError).toBe(true); expect(lastReceipt().reason).toBe(reason); expect(run).not.toHaveBeenCalled(); expect(tickets.consume).not.toHaveBeenCalled(); };
 
-describe('governed delegation', () => {
-  it('tools/list advertises prompt as required and documents timeout', async () => {
-    const tools = await client.listTools();
-    const tool = tools.tools.find(item => item.name === 'claude')!;
+afterEach(() => {
+  vi.unstubAllEnvs();
+  if (existsSync(receipt)) {
+    const text = readFileSync(receipt, 'utf8');
+    expect(text).not.toContain('secret');
+    expect(text).not.toContain('answer');
+  }
+});
+
+const call = (args: Record<string, unknown> = {}, delegate = client) =>
+  delegate.callTool({ name: 'claude', arguments: { prompt: 'secret prompt', ...args } });
+const receipts = () => readFileSync(receipt, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
+const receiptRow = (details: Record<string, unknown>) =>
+  ({ ts: expect.any(String), cwd: root, child_cwd: null, child_add_dirs: null, ...details });
+const expectRefused = (response: Awaited<ReturnType<typeof call>>, reason: string, details: Record<string, unknown> = {}, message = `Refused: ${reason}.`) => {
+  expect(response).toEqual({ content: [{ type: 'text', text: message }], isError: true });
+  expect(receipts()).toEqual([receiptRow({ status: 'refused', reason, ...details })]);
+  expect(run).not.toHaveBeenCalled();
+};
+
+describe('read-only delegation', () => {
+  it('advertises a required prompt, the timeout bounds, and the read-only hint', async () => {
+    const { tools } = await client.listTools();
+    const tool = tools.find(item => item.name === 'claude')!;
     expect(tool.description).toMatch(/one-shot.*read-only/i);
+    expect(tool.annotations?.readOnlyHint).toBe(true);
     expect(tool.inputSchema.required).toContain('prompt');
     const properties = tool.inputSchema.properties as Record<string, { description: string }>;
     expect(properties.prompt.description).toMatch(/required/i);
@@ -51,115 +67,140 @@ describe('governed delegation', () => {
     expect(properties.timeout.description).toMatch(/30m/);
     expect(properties.timeout.description).toContain(String.raw`^\d+(s|m)$`);
     for (const field of ['model', 'effort', 'cwd', 'add_dirs']) expect(properties[field].description).toBeTruthy();
+    expect(properties).not.toHaveProperty('grant');
   });
-  it.each([['no-ticket', () => { delete process.env.AI_DELEGATION_TICKET; }], ['depth', () => { process.env.CLAUDE_DELEGATE_DEPTH = '1'; }]])('refuses %s before reading ticket', async (reason, setup) => {
-    setup(); expectRefusedClean(await call(), reason); expect(tickets.show).not.toHaveBeenCalled();
-    expect(lastReceipt()).toMatchObject({ status: 'refused', reason, ticket_hash: null, parent_harness: null, dispatch_id: null, project: null, cwd: null });
+
+  it('validates arguments before depth', async () => {
+    const nested = await connect({ startedByLeg: true });
+    const response = await nested.callTool({ name: 'claude', arguments: {} });
+    expectRefused(response, 'bad-request');
   });
-  it.each(['unknown', 'expired', 'budget', 'store-unreadable'])('refuses ticket denial %s', async reason => {
-    tickets.show.mockResolvedValue({ allowed: false, reason }); expectRefusedClean(await call(), reason);
+
+  it('refuses a leg before resolving directories and records depth', async () => {
+    const nested = await connect({ startedByLeg: true });
+    expectRefused(await call({ cwd: 'missing' }, nested), 'depth', {}, depthMessage);
   });
-  it('refuses a failed show helper', async () => {
-    tickets.show.mockRejectedValue(new Error('secret')); expectRefusedClean(await call(), 'store-unreadable');
+
+  it('detects leg depth by default when the server starts', async () => {
+    vi.stubEnv('AI_LEG_DEPTH', '1');
+    const nested = await connect();
+    vi.stubEnv('AI_LEG_DEPTH', undefined);
+    expectRefused(await call({}, nested), 'depth', {}, depthMessage);
   });
-  it.each(['cwd', 'add_dirs'])('refuses outside %s without consuming', async key => {
-    const evil = project + '-evil'; mkdirSync(evil);
-    const args = key === 'cwd' ? { cwd: evil } : { add_dirs: [evil] };
-    expectRefusedClean(await call(args), 'outside-parent');
+
+  it.each([
+    { startedByLeg: true, text: 'Refused: receipt could not be written.' },
+    { startedByLeg: false, text: 'Claude failed: receipt could not be written.' },
+  ])('reports a receipt write failure with startedByLeg=$startedByLeg', async ({ startedByLeg, text }) => {
+    const blocked = join(dir, 'file');
+    writeFileSync(blocked, '');
+    const delegate = await connect({ startedByLeg, receiptPath: join(blocked, 'receipt') });
+    expect(await call({}, delegate)).toEqual({ content: [{ type: 'text', text }], isError: true });
+    expect(run).toHaveBeenCalledTimes(startedByLeg ? 0 : 1);
   });
-  it('refuses a symlink resolving outside', async () => {
-    symlinkSync(dir, join(project, 'escape')); expectRefusedClean(await call({ cwd: 'escape' }), 'outside-parent');
+
+  it('uses the server cwd when no root is supplied', async () => {
+    const delegate = await connect({ root: undefined, startedByLeg: false });
+    expect((await call({}, delegate)).isError).toBe(false);
+    expect(run.mock.calls[0][0].cwd).toBe(realpathSync(process.cwd()));
+    expect(receipts()[0].cwd).toBe(process.cwd());
   });
-  it.each(['revoked', 'revision-changed', 'prompt-like text'])('maps parent denial %s safely', async reason => {
-    grants.check.mockResolvedValue({ ...decision, allowed: false, reason }); expectRefusedClean(await call(), reason === 'prompt-like text' ? 'checker-failed' : `parent-refused:${reason}`);
+
+  it.each([['answer', 'answer'], ['', '(empty response)']])('runs once with defaults and records the result for %j', async (response, text) => {
+    run.mockResolvedValue({ ...result, response });
+    expect(await call()).toEqual({
+      content: [{ type: 'text', text }],
+      structuredContent: { status: 'ok', response, model_resolved: 'resolved', duration_seconds: 1 },
+      isError: false,
+    });
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0][0]).toEqual({ prompt: 'secret prompt', model: 'opus', timeoutMs: 1_200_000, cwd: root, addDirs: [] });
+    expect(receipts()).toEqual([receiptRow({
+      status: 'ok', reason: null, child_cwd: root, child_add_dirs: [], model_resolved: 'resolved', duration_seconds: 1,
+    })]);
+    expect(statSync(receipt).mode & 0o777).toBe(0o600);
   });
-  it('refuses checker failure and scope change', async () => {
-    grants.check.mockRejectedValueOnce(new Error('secret')); expectRefusedClean(await call(), 'checker-failed');
-    grants.check.mockResolvedValueOnce({ ...decision, effectiveHash: 'different' }); expectRefusedClean(await call(), 'scope-changed');
+
+  it('allows repeated calls with old admission inputs', async () => {
+    vi.stubEnv('AI_DELEGATION_TICKET', 'obsolete');
+    vi.stubEnv('CLAUDE_DELEGATE_DEPTH', '1');
+    for (let i = 0; i < 6; i++) expect((await call({ grant: 'unknown' })).isError).toBe(false);
+    expect(run).toHaveBeenCalledTimes(6);
+    expect(receipts().map(row => row.status)).toEqual(Array(6).fill('ok'));
   });
-  it('checks the bound parent then runs once with resolved cwd and records an ok receipt', async () => {
-    mkdirSync(join(project, 'sub')); const response = await call({ cwd: 'sub' });
-    expect(grants.check).toHaveBeenCalledWith({ phase: 'resume', harness: 'codex', cwd: project, addDirs: [], grantId: null, revision: null, boundProject: 'p' });
-    expect(run).toHaveBeenCalledOnce(); expect(run.mock.calls[0][0]).toMatchObject({ cwd: join(project, 'sub'), model: 'opus', timeoutMs: 1200000 });
-    expect(response.structuredContent).toMatchObject({ status: 'ok', response: 'answer', model_resolved: 'resolved', ticket_remaining: 3 });
-    expect(lastReceipt()).toMatchObject({ status: 'ok', reason: null }); expect(readFileSync(receipt, 'utf8')).not.toContain('secret prompt');
+
+  it.each([
+    ['.', 'extra', '.', 'extra'],
+    ['sub', 'extra', 'sub', 'extra'],
+    ['inside', 'inside', 'sub', 'sub'],
+  ])('resolves cwd %s and extra dir %s from the server root', async (cwd, addDir, expectedCwd, expectedAddDir) => {
+    mkdirSync(join(root, 'sub'));
+    mkdirSync(join(root, 'extra'));
+    symlinkSync(join(root, 'sub'), join(root, 'inside'));
+    const childCwd = join(root, expectedCwd);
+    const childAddDirs = [join(root, expectedAddDir), root];
+    expect((await call({ cwd, add_dirs: [addDir, root] })).isError).toBe(false);
+    expect(run.mock.calls[0][0]).toMatchObject({ cwd: childCwd, addDirs: childAddDirs });
+    expect(receipts()[0]).toMatchObject({ cwd: root, child_cwd: childCwd, child_add_dirs: childAddDirs });
   });
-  it('reads model settings per call', async () => {
-    writeFileSync(settings, JSON.stringify({ model: 'configured' })); await call(); expect(run.mock.calls[0][0]).toMatchObject({ model: 'configured', cwd: project });
-    await call({ model: 'explicit' }); expect(run.mock.calls[1][0].model).toBe('explicit');
+
+  describe.each(['cwd', 'add_dirs'] as const)('%s containment', field => {
+    it.each(['..', '../root2', 'escape', 'missing'])('refuses %s', async path => {
+      const sibling = join(dir, 'root2');
+      mkdirSync(sibling);
+      symlinkSync(sibling, join(root, 'escape'));
+      const outside = path === '..' ? dir : sibling;
+      const details = path === 'missing' ? {} : {
+        child_cwd: field === 'cwd' ? outside : root,
+        child_add_dirs: field === 'add_dirs' ? [root, outside] : [],
+      };
+      const args = field === 'cwd' ? { cwd: path } : { add_dirs: ['.', path] };
+      expectRefused(await call(args), 'outside-parent', details);
+    });
   });
-  it('records a missing prompt as a bad request', async () => {
-    const result = await client.callTool({ name: 'claude', arguments: {} });
-    expectRefusedClean(result, 'bad-request'); expect(tickets.show).not.toHaveBeenCalled();
+
+  it('reads model settings per call and forwards explicit model and effort', async () => {
+    writeFileSync(settings, JSON.stringify({ model: 'configured' }));
+    await call();
+    writeFileSync(settings, JSON.stringify({ model: '' }));
+    await call();
+    await call({ model: 'explicit', effort: 'high' });
+    expect(run.mock.calls.map(([options]) => options.model)).toEqual(['configured', 'opus', 'explicit']);
+    expect(run.mock.calls[2][0].effort).toBe('high');
   });
-  it('rejects invalid timeout before ticket read', async () => {
-    expectRefusedClean(await call({ timeout: '31m' }), 'bad-request'); expect(tickets.show).not.toHaveBeenCalled();
+
+  it.each([{ timeout: '31m' }, { timeout: '0s' }, { timeout: '0m' }, { timeout: '1801s' }, { prompt: '' },
+    { model: 1 }, { effort: '' }, { cwd: '' }, { add_dirs: [2] }])('rejects invalid arguments %j', async args => {
+    expectRefused(await call(args), 'bad-request');
   });
-  it.each(['consume-indeterminate', 'store-unreadable', 'budget'])('refuses consume failure %s', async reason => {
-    tickets.consume.mockResolvedValue({ allowed: false, reason }); expect((await call()).isError).toBe(true); expect(run).not.toHaveBeenCalled(); expect(lastReceipt().reason).toBe(reason);
-  });
-  it.each([['cancelled', 'cancelled'], ['no-result', 'no-result'], ['other', 'child-error']])('records child rejection %s', async (code, reason) => {
-    run.mockRejectedValue(Object.assign(new Error('secret'), { code })); expect((await call()).isError).toBe(true); expect(lastReceipt()).toMatchObject({ status: 'error', reason });
-  });
-  it.each([['error', 'child-error'], ['timeout', 'timeout']])('reports child %s as error', async (status, reason) => {
-    run.mockResolvedValue({ ...result, status }); expect((await call()).isError).toBe(true); expect(lastReceipt()).toMatchObject({ status, reason });
-  });
-  it('refuses when the real ticket helper exits 3', async () => {
-    const helper = join(dir, 'helper'); writeFileSync(helper, '#!/usr/bin/env node\nprocess.exit(3)\n'); chmodSync(helper, 0o755);
-    const actual = new TicketClient(helper); tickets.show.mockImplementation(actual.show.bind(actual));
-    expectRefusedClean(await call(), 'store-unreadable');
-  });
-  it('refuses a missing real checker without consuming', async () => {
-    grants.check.mockImplementation(new GrantClient(join(dir, 'missing')).check.bind(new GrantClient(join(dir, 'missing'))));
-    expectRefusedClean(await call(), 'checker-failed');
-  });
-  it.each(['process.exit(1)', "console.log('garbage')"])('refuses when a real consume helper loses its reply: %s', async finish => {
-    const helper = join(dir, 'helper'); const marker = join(dir, 'consumed');
-    writeFileSync(helper, `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(marker)}, 'decremented'); ${finish}\n`); chmodSync(helper, 0o755);
-    const actual = new TicketClient(helper); tickets.consume.mockImplementation(actual.consume.bind(actual));
-    expect((await call()).isError).toBe(true); expect(readFileSync(marker, 'utf8')).toBe('decremented');
-    expect(lastReceipt().reason).toBe('consume-indeterminate'); expect(run).not.toHaveBeenCalled();
-  });
-  it.each([['revoked', { allowed: false, reason: 'revoked' }, 'parent-refused:revoked'], ['scope', { ...decision, effectiveHash: 'changed' }, 'scope-changed']])('revalidates parent on each call: %s', async (_name, second, reason) => {
-    expect((await call()).isError).not.toBe(true);
-    grants.check.mockResolvedValueOnce(second);
-    expect((await call()).isError).toBe(true);
-    expect(lastReceipt().reason).toBe(reason);
-    expect(grants.check).toHaveBeenCalledTimes(2); expect(run).toHaveBeenCalledOnce(); expect(tickets.consume).toHaveBeenCalledOnce();
-  });
-  it('allows a ticket add_dir as cwd and resolves add_dirs', async () => {
-    const other = join(dir, 'other'); mkdirSync(other); mkdirSync(join(other, 'sub')); symlinkSync(join(other, 'sub'), join(other, 'link'));
-    ticket.add_dirs = [other];
-    expect((await call({ cwd: other, add_dirs: [join(other, 'link')] })).isError).not.toBe(true);
-    expect(run.mock.calls[0][0]).toMatchObject({ cwd: realpathSync(other), addDirs: [realpathSync(join(other, 'sub'))] });
-    expect(lastReceipt()).toMatchObject({ cwd: project, child_cwd: realpathSync(other), child_add_dirs: [realpathSync(join(other, 'sub'))] });
-  });
-  it('rejects an add_dirs symlink outside', async () => {
-    symlinkSync(dir, join(project, 'escape')); expectRefusedClean(await call({ add_dirs: ['escape'] }), 'outside-parent');
-  });
-  it.each(['0s', '0m', '1801s'])('rejects timeout %s before show', async timeout => {
-    expectRefusedClean(await call({ timeout }), 'bad-request'); expect(tickets.show).not.toHaveBeenCalled();
-    expect(lastReceipt()).toMatchObject({ child_cwd: null, child_add_dirs: null });
-  });
+
   it.each(['30m', '1800s'])('accepts timeout %s', async timeout => {
-    expect((await call({ timeout })).isError).not.toBe(true); expect(run.mock.calls[0][0].timeoutMs).toBe(1800000);
+    expect((await call({ timeout })).isError).toBe(false);
+    expect(run.mock.calls[0][0].timeoutMs).toBe(1_800_000);
   });
-  it('caps timeout at consumed ticket expiry', async () => {
-    tickets.consume.mockResolvedValue({ ...ticket, expires_at: new Date(Date.now() + 5000).toISOString().replace(/\.\d{3}Z$/, 'Z') });
-    expect((await call({ timeout: '20m' })).isError).not.toBe(true);
-    expect(run.mock.calls[0][0].timeoutMs).toBeGreaterThan(0); expect(run.mock.calls[0][0].timeoutMs).toBeLessThanOrEqual(5000);
+
+  it.each([['cancelled', 'cancelled'], ['no-result', 'no-result'], ['other', 'child-error']])('records child rejection %s', async (code, reason) => {
+    run.mockRejectedValue(Object.assign(new Error('secret'), { code }));
+    expect(await call()).toEqual({ content: [{ type: 'text', text: `Claude failed: ${reason}.` }], isError: true });
+    expect(receipts()).toEqual([receiptRow({ status: 'error', reason, child_cwd: root, child_add_dirs: [] })]);
   });
-  it.each([undefined, 'not-a-date'])('refuses malformed consumed expiry %s', async expires_at => {
-    tickets.consume.mockResolvedValue({ ...ticket, expires_at });
-    expect((await call()).isError).toBe(true); expect(lastReceipt().reason).toBe('consume-indeterminate'); expect(run).not.toHaveBeenCalled();
+
+  it.each([['error', 'child-error'], ['timeout', 'timeout']] as const)('reports child %s', async (status, reason) => {
+    run.mockResolvedValue({ ...result, status });
+    expect(await call()).toEqual({
+      content: [{ type: 'text', text: `Claude failed: ${reason}.` }],
+      structuredContent: { status, response: '', model_resolved: 'resolved', duration_seconds: 1 },
+      isError: true,
+    });
+    expect(receipts()).toEqual([receiptRow({
+      status, reason, child_cwd: root, child_add_dirs: [], model_resolved: 'resolved', duration_seconds: 1,
+    })]);
   });
-  it('refuses if consumed ticket already expired', async () => {
-    tickets.consume.mockResolvedValue({ ...ticket, expires_at: '2000-01-01T00:00:00Z' });
-    expect((await call()).isError).toBe(true); expect(lastReceipt().reason).toBe('expired'); expect(run).not.toHaveBeenCalled();
-    expect(lastReceipt()).toMatchObject({ child_cwd: project, child_add_dirs: [] });
-  });
+
   it('sends progress while running', async () => {
     run.mockImplementation(async () => { await new Promise(r => setTimeout(r, 50)); return result; });
-    let progress = 0; await client.callTool({ name: 'claude', arguments: { prompt: 'hi' } }, undefined, { onprogress: () => { progress++; } }); expect(progress).toBeGreaterThan(0);
+    let progress = 0;
+    await client.callTool({ name: 'claude', arguments: { prompt: 'hi' } }, undefined, { onprogress: () => { progress++; } });
+    expect(progress).toBeGreaterThan(0);
   });
 });

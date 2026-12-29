@@ -18,8 +18,8 @@ if (prompt === 'hang') {
   setInterval(() => {}, 60_000);
 } else {
   const response = prompt === 'inspect' ? JSON.stringify({
-    stdin, cwd: process.cwd(), depth: process.env.CLAUDE_DELEGATE_DEPTH ?? null,
-    claudecode: process.env.CLAUDECODE ?? null, ticket: process.env.AI_DELEGATION_TICKET ?? null,
+    stdin, cwd: process.cwd(), depth: process.env.AI_LEG_DEPTH ?? null,
+    claudecode: process.env.CLAUDECODE ?? null,
   }) : 'answer';
   emit({ type: 'result', subtype: prompt === 'fail' ? 'error_during_execution' : 'success', result: response,
     session_id: 'session-123', num_turns: 2, duration_ms: 1250,
